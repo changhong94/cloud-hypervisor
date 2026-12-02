@@ -226,31 +226,6 @@ impl QcowMetadata {
         Ok(mappings)
     }
 
-    /// Enumerate one L2 table at a time for offline compaction. Explicit zero
-    /// entries are data overrides too: skipping them would resurrect backing data.
-    pub(super) fn allocated_clusters(&self, l1_index: usize) -> io::Result<Vec<u64>> {
-        let mut inner = self.inner.write().unwrap();
-        let Some(&table) = inner.l1_table.get(l1_index) else {
-            return Ok(Vec::new());
-        };
-        if table == 0 {
-            return Ok(Vec::new());
-        }
-        inner.cache_l2_cluster(l1_index, table)?;
-        let cluster_size = inner.raw_file.cluster_size();
-        Ok(inner
-            .l2_cache
-            .get(l1_index)
-            .unwrap()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &entry)| {
-                let offset = (l1_index as u64 * inner.l2_entries + index as u64) * cluster_size;
-                (!l2_entry_is_empty(entry) && offset < inner.header.size).then_some(offset)
-            })
-            .collect())
-    }
-
     /// Maps a guest write address to a write mapping.
     ///
     /// Always takes a write lock since writes may need to allocate clusters,
@@ -281,33 +256,6 @@ impl QcowMetadata {
     /// clean shutdown.
     pub(super) fn shutdown(&self) {
         let _ = self.finish();
-    }
-
-    pub(super) fn fork_backing_config(
-        &self,
-    ) -> io::Result<Option<super::header::BackingFileConfig>> {
-        use std::os::fd::AsRawFd;
-        let inner = self.inner.read().unwrap();
-        let mut config = inner.header.backing_file.clone();
-        if let Some(config) = &mut config
-            && !std::path::Path::new(&config.path).is_absolute()
-        {
-            let path = std::fs::read_link(format!(
-                "/proc/self/fd/{}",
-                inner.raw_file.file().as_raw_fd()
-            ))?;
-            let parent = path
-                .parent()
-                .ok_or_else(|| io::Error::other("Missing backing directory"))?;
-            config.path = parent.join(&config.path).to_string_lossy().into_owned();
-        }
-        Ok(config)
-    }
-
-    pub(super) fn fork_close_retained(&self) -> bool {
-        self.retirement_owner
-            .load(std::sync::atomic::Ordering::Acquire)
-            != 0
     }
 
     pub(super) fn retain_fork_close(self: &Arc<Self>) -> Option<Arc<Self>> {

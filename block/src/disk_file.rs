@@ -96,13 +96,6 @@ pub trait ForkRetirement: Send {
 /// Default is a no-op for formats that keep no metadata cache
 /// (e.g. raw, fixed vhd).
 pub trait MetadataSync: Send + Debug {
-    /// Prepare only the immutable backing prefix while the guest runs. Publish
-    /// this reader only after the live writer is checkpointed and retired.
-    fn prepare_fork_backing(
-        &self,
-    ) -> BlockResult<Option<crate::formats::qcow::PreparedQcowBacking>> {
-        Ok(None)
-    }
     /// Called only after draining writes and sync_metadata, before destroying
     /// the old device. Retains the terminal close work across the host fork.
     fn defer_fork_shutdown(&self) -> Option<Box<dyn ForkRetirement>> {

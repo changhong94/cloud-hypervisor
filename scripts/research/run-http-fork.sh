@@ -9,6 +9,7 @@ output=$(realpath "$output")
 cc -std=c11 -O2 -static -Wall -Wextra -Werror -DFORK_SERIAL_CONTROL \
     "$repo/scripts/research/linux-fork-init.c" -o "$output/root/init"
 (cd "$output/root" && printf 'init\n' | cpio --quiet -o -H newc) > "$output/initramfs.cpio"
-cargo build --manifest-path "$repo/Cargo.toml" -p cloud-hypervisor
+export CH_OUTPUT_ROOT=${CH_OUTPUT_ROOT:-$repo/build/$(cat "$repo/PRODUCT")}
+"$repo/scripts/build-product.sh"
 python3 "$repo/scripts/research/test-http-fork.py" \
-    "$repo/target/debug/cloud-hypervisor" "$kernel" "$output/initramfs.cpio" "$output"
+    "$CH_OUTPUT_ROOT/bin/cloud-hypervisor" "$kernel" "$output/initramfs.cpio" "$output"

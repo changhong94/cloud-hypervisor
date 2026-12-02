@@ -457,13 +457,9 @@ pub struct ForkState {
     pub config: VmConfig,
     snapshot: Snapshot,
     memory: Arc<GuestMemoryMmap>,
-    disk_merge: Option<Arc<crate::fork_disk::MergeJob>>,
     vm_retirement: Arc<Mutex<Option<VmRetirement>>>,
     parent_vm: Arc<Mutex<Option<Arc<dyn hypervisor::Vm>>>>,
     mmu_worker: Option<KernelMmuWorker>,
-    prepared_disks: Arc<Mutex<Option<crate::fork_disk::PreparedBranch>>>,
-    prepared_opens: Arc<Mutex<Vec<block::formats::qcow::PreparedQcowOpen>>>,
-    prepared_backings: Arc<Mutex<Vec<block::formats::qcow::PreparedQcowBacking>>>,
     retired_disks: Arc<Mutex<Vec<Box<dyn block::disk_file::ForkRetirement>>>>,
     retirement_peer: Arc<Mutex<Option<UnixStream>>>,
     disk_retirement: Option<Arc<crate::fork_retirement::DiskRetirementJob>>,
@@ -594,59 +590,7 @@ fn new_socket_path(path: &Path) -> Result<PathBuf, Error> {
     }
 }
 
-/// One uncommitted preparation per VM. Drop rolls back only owned names.
-pub(crate) struct PreparedSnapshotDisks {
-    request: Vec<u8>,
-    disks: Vec<u8>,
-    branch: Option<crate::fork_disk::PreparedBranch>,
-}
-
 impl Vmm {
-    pub(crate) fn prepare_snapshot_disks(&mut self, request: VmForkConfig) -> Result<(), Error> {
-        self.prepared_snapshot_disks.take();
-        if !self.fork_enabled || request.snapshot_directory.is_none() {
-            return Err(unsupported(
-                "Disk preparation requires enabled offline capture",
-            ));
-        }
-        if self
-            .fork_operations
-            .lock()
-            .unwrap()
-            .iter()
-            .any(ForkOperation::pending)
-        {
-            return Err(Error::ForkBusy);
-        }
-        if let Some(job) = self.disk_retirement.take() {
-            job.wait().map_err(|e| unsupported(&e.to_string()))?;
-        }
-        if let Some(job) = self.disk_merge.take() {
-            job.finish().map_err(|e| unsupported(&e.to_string()))?;
-        }
-        let vm = match &self.vm {
-            VmOwnership::Owned(vm) if vm.get_state() == VmState::Running => vm,
-            _ => return Err(Error::VmNotRunning),
-        };
-        let config = vm.get_config().lock().unwrap().clone();
-        validate_config(&config)?;
-        crate::fork_disk::ready_to_pause(&config).map_err(|e| unsupported(&e.to_string()))?;
-        static NEXT_PREPARATION: AtomicU64 = AtomicU64::new(1);
-        let operation = format!(
-            "prepared-{}-{}",
-            process::id(),
-            NEXT_PREPARATION.fetch_add(1, Ordering::Relaxed)
-        );
-        let branch = crate::fork_disk::prepare(&config, &request, &operation)
-            .map_err(|e| unsupported(&e.to_string()))?;
-        self.prepared_snapshot_disks = Some(PreparedSnapshotDisks {
-            request: serde_json::to_vec(&request).unwrap(),
-            disks: serde_json::to_vec(&config.disks).unwrap(),
-            branch,
-        });
-        Ok(())
-    }
-
     pub(crate) fn prepare_fork(
         &mut self,
         mut request: VmForkConfig,
@@ -669,8 +613,6 @@ impl Vmm {
         {
             return Err(Error::ForkBusy);
         }
-        let prepared_snapshot = self.prepared_snapshot_disks.take();
-        let request_key = serde_json::to_vec(&request).unwrap();
         let vm = match &mut self.vm {
             VmOwnership::Owned(vm) => vm,
             VmOwnership::Migration { .. } => return Err(Error::VmMigrating),
@@ -690,19 +632,7 @@ impl Vmm {
         }
         let config = vm.get_config().lock().unwrap().clone();
         validate_config(&config)?;
-        if let Some(prepared) = &prepared_snapshot {
-            if prepared.request != request_key
-                || prepared.disks != serde_json::to_vec(&config.disks).unwrap()
-            {
-                return Err(unsupported(
-                    "Prepared capture no longer matches request or disks",
-                ));
-            }
-            // PreparedBranch::commit rechecks active inode/path after quiescence.
-        } else {
-            crate::fork_disk::validate(&config, &request)
-                .map_err(|e| unsupported(&e.to_string()))?;
-        }
+        crate::fork_disk::validate(&config, &request).map_err(|e| unsupported(&e.to_string()))?;
         if let Some(directory) = &mut request.snapshot_directory {
             let metadata = fs::symlink_metadata(&*directory)
                 .map_err(|e| unsupported(&format!("Capture directory: {e}")))?;
@@ -853,10 +783,6 @@ impl Vmm {
             job.wait().map_err(|e| unsupported(&e.to_string()))?;
         }
         self.disk_retirement.take();
-        if let Some(job) = self.disk_merge.take() {
-            job.finish().map_err(|e| unsupported(&e.to_string()))?;
-        }
-        crate::fork_disk::ready_to_pause(&config).map_err(|e| unsupported(&e.to_string()))?;
         static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
         let operation_id = format!(
@@ -866,24 +792,6 @@ impl Vmm {
         );
         let preparation_started = Instant::now();
         let running = vm.get_state() == VmState::Running;
-        let prepared_disks = if let Some(prepared) = prepared_snapshot {
-            prepared.branch
-        } else {
-            crate::fork_disk::prepare(&config, &request, &operation_id)
-                .map_err(|e| unsupported(&e.to_string()))?
-        };
-        fork_log!(
-            "VM_FORK disk_prepare_before_pause_ms={:.3} guest_running={running}",
-            preparation_started.elapsed().as_secs_f64() * 1000.0
-        );
-        let backing_started = Instant::now();
-        let prepared_backings = vm
-            .prepare_fork_backings()
-            .map_err(|e| unsupported(&e.to_string()))?;
-        fork_log!(
-            "VM_FORK backing_prepare op={operation_id} elapsed_ms={:.3} guest_running={running}",
-            backing_started.elapsed().as_secs_f64() * 1000.0
-        );
         // An explicit legacy switch supports controlled same-binary comparisons.
         let parent_vm = if std::env::var_os("CH_FORK_REBUILD_PARENT").is_some() {
             None
@@ -1026,13 +934,9 @@ impl Vmm {
             config,
             snapshot,
             memory,
-            disk_merge: None,
             vm_retirement: Arc::new(Mutex::new(vm_retirement)),
             parent_vm: Arc::new(Mutex::new(parent_vm)),
             mmu_worker,
-            prepared_disks: Arc::new(Mutex::new(prepared_disks)),
-            prepared_opens: Arc::default(),
-            prepared_backings: Arc::new(Mutex::new(prepared_backings)),
             retired_disks,
             retirement_peer: Arc::default(),
             disk_retirement: None,
@@ -1041,12 +945,7 @@ impl Vmm {
     }
 
     pub(crate) fn restore_fork(&mut self, state: ForkState) -> Result<(), Error> {
-        let _prepared_opens = block::formats::qcow::PreparedQcowScope::enter_with_backings(
-            std::mem::take(&mut *state.prepared_opens.lock().unwrap()),
-            std::mem::take(&mut *state.prepared_backings.lock().unwrap()),
-        );
         self.fork_pause_started = Some(state.started);
-        self.disk_merge = state.disk_merge;
         self.disk_retirement = state.disk_retirement;
         self.vm_config = Some(Arc::new(Mutex::new(state.config)));
         self.console_info =
@@ -1137,10 +1036,6 @@ impl ForkState {
     }
 
     /// Spawn before narrowed runtime workers, but after the single-threaded fork.
-    pub fn start_disk_merge(&mut self) -> io::Result<()> {
-        self.disk_merge = crate::fork_disk::start_merge(&self.config)?;
-        Ok(())
-    }
     pub fn parent_ready(&mut self) {
         // All new disk backings are open now. Offline capture has no child VM
         // to restore, so close the old owner while the API/agent resume proceeds.
@@ -1199,11 +1094,7 @@ impl ForkState {
             // Device/disk owners have already been destroyed. Only the final
             // VM fd and slot mapping retire concurrently with independent
             // disk preparation and read-only RAM accounting.
-            let mut prepared = self.prepared_disks.lock().unwrap().take();
-            if let Some(prepared) = &mut prepared {
-                *self.prepared_opens.lock().unwrap() = std::mem::take(&mut prepared.opens);
-            }
-            let mut disks = crate::fork_disk::commit(&mut self.config, prepared)?;
+            let mut disks = None;
             if let Some(paths) = &self.request.native_child_disks {
                 crate::fork_disk::validate(&self.config, &self.request)?;
                 let mut native = self

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+os.environ["CH_FORK_ACCOUNT_PSS"] = "1"
 binary, kernel, initramfs, directory = sys.argv[1:]
 out = Path(directory).resolve()
 out.mkdir(parents=True, exist_ok=True)

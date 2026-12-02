@@ -9,8 +9,6 @@
 
 mod backing;
 mod common;
-mod compact;
-pub use compact::{MergeStats, merge_layers, merge_layers_cancellable, merge_layers_reflink};
 mod decoder;
 mod engine_sync;
 #[cfg(feature = "io_uring")]
@@ -18,10 +16,6 @@ mod engine_uring;
 mod header;
 mod metadata;
 mod parser;
-mod prepared;
-pub use prepared::{
-    PreparedQcowBacking, PreparedQcowOpen, PreparedQcowScope, create_prepared_image,
-};
 mod qcow_raw_file;
 mod refcount;
 mod util;
@@ -336,9 +330,6 @@ impl disk_file::ForkRetirement for QcowForkRetirement {
 }
 
 impl disk_file::MetadataSync for QcowDisk {
-    fn prepare_fork_backing(&self) -> BlockResult<Option<PreparedQcowBacking>> {
-        prepared::prepare_backing(self).map(Some)
-    }
     fn defer_fork_shutdown(&self) -> Option<Box<dyn disk_file::ForkRetirement>> {
         self.metadata
             .retain_fork_close()

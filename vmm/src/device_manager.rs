@@ -2750,23 +2750,6 @@ impl DeviceManager {
         Ok(tpm)
     }
 
-    pub(crate) fn prepare_fork_backings(
-        &self,
-    ) -> std::io::Result<Vec<block::formats::qcow::PreparedQcowBacking>> {
-        let mut backings = Vec::new();
-        for dev in &self.block_devices {
-            if let Some(backing) = dev
-                .lock()
-                .unwrap()
-                .prepare_fork_backing()
-                .map_err(std::io::Error::other)?
-            {
-                backings.push(backing);
-            }
-        }
-        Ok(backings)
-    }
-
     pub(crate) fn preflush_fork_disks(&self) -> std::io::Result<()> {
         for dev in &self.block_devices {
             dev.lock()

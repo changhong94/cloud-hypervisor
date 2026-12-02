@@ -1045,15 +1045,6 @@ impl Block {
         Ok(())
     }
 
-    pub fn prepare_fork_backing(
-        &self,
-    ) -> block::error::BlockResult<Option<block::formats::qcow::PreparedQcowBacking>> {
-        if self.read_only() {
-            return Ok(None);
-        }
-        self.disk_image.prepare_fork_backing()
-    }
-
     pub fn retain_fork_close(&self) -> Option<Box<dyn block::disk_file::ForkRetirement>> {
         self.disk_image.defer_fork_shutdown()
     }

@@ -152,7 +152,6 @@ pub(super) fn shared_backing_from(bf: BackingFile) -> BlockResult<Arc<dyn Backin
     let (kind, virtual_size) = bf.into_kind();
 
     match kind {
-        BackingKind::Inherited { reader, .. } => Ok(reader),
         BackingKind::Raw(file) => {
             let manifest = crate::manifest::Descriptor::read(&file)
                 .and_then(|d| d.map(crate::manifest::Reader::new).transpose())

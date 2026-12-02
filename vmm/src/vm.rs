@@ -588,12 +588,6 @@ impl Drop for Vm {
 impl Vm {
     pub const HANDLED_SIGNALS: [i32; 1] = [SIGWINCH];
 
-    pub(crate) fn prepare_fork_backings(
-        &self,
-    ) -> std::io::Result<Vec<block::formats::qcow::PreparedQcowBacking>> {
-        self.device_manager.lock().unwrap().prepare_fork_backings()
-    }
-
     pub(crate) fn preflush_fork_disks(&self) -> std::io::Result<()> {
         self.device_manager.lock().unwrap().preflush_fork_disks()
     }

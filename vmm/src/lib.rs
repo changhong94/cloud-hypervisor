@@ -88,7 +88,6 @@ pub mod device_manager;
 pub mod device_tree;
 pub mod fork;
 mod fork_disk;
-pub use fork_disk::compact_restored_disk;
 mod fork_retirement;
 #[cfg(feature = "guest_debug")]
 mod gdb;
@@ -790,9 +789,7 @@ pub struct Vmm {
     fork_operations: fork::ForkOperations,
     fork_state: Option<fork::ForkState>,
     fork_pause_started: Option<std::time::Instant>,
-    disk_merge: Option<Arc<fork_disk::MergeJob>>,
     disk_retirement: Option<Arc<fork_retirement::DiskRetirementJob>>,
-    prepared_snapshot_disks: Option<fork::PreparedSnapshotDisks>,
     vm_config: Option<Arc<Mutex<VmConfig>>>,
     seccomp_action: SeccompAction,
     hypervisor: Arc<dyn hypervisor::Hypervisor>,
@@ -1036,9 +1033,7 @@ impl Vmm {
             fork_operations: Arc::default(),
             fork_state: None,
             fork_pause_started: None,
-            disk_merge: None,
             disk_retirement: None,
-            prepared_snapshot_disks: None,
             vm_config: None,
             seccomp_action,
             hypervisor,
@@ -2511,7 +2506,6 @@ impl Vmm {
     }
 
     fn stop_threads(&mut self) -> Result<()> {
-        self.disk_merge.take();
         self.disk_retirement.take();
         // Trigger the termination of the signal_handler thread
         if let Some(signals) = self.signals.take() {
@@ -2621,8 +2615,10 @@ impl RequestHandler for Vmm {
         fork::operations_snapshot(&self.fork_operations)
     }
 
-    fn vm_fork_prepare(&mut self, request: api::VmForkConfig) -> result::Result<(), VmError> {
-        self.prepare_snapshot_disks(request)
+    fn vm_fork_prepare(&mut self, _request: api::VmForkConfig) -> result::Result<(), VmError> {
+        Err(VmError::ForkUnsupported(
+            "Legacy disk preparation is unsupported by fork2".into(),
+        ))
     }
 
     fn vm_fork(
@@ -2860,9 +2856,6 @@ impl RequestHandler for Vmm {
             fork::trace_point("resume_done");
             fork::set_trace(None);
             if let Some(job) = &self.disk_retirement {
-                job.start();
-            }
-            if let Some(job) = &self.disk_merge {
                 job.start();
             }
             if let Some(started) = self.fork_pause_started.take() {
@@ -3188,7 +3181,6 @@ impl RequestHandler for Vmm {
 
     fn vm_delete(&mut self) -> result::Result<(), VmError> {
         self.prepared_restore_vm.take();
-        self.disk_merge.take();
         self.disk_retirement.take();
         if self.vm_config.is_none() {
             return Ok(());
@@ -3253,7 +3245,6 @@ impl RequestHandler for Vmm {
     fn vm_resize_disk(&mut self, id: String, desired_size: u64) -> result::Result<(), VmError> {
         // Capacity is runtime state, not part of DiskConfig. Never reuse empty
         // leaves sized before a resize request (including a failed resize).
-        self.prepared_snapshot_disks.take();
         self.vm_config.as_ref().ok_or(VmError::VmNotCreated)?;
 
         match self.vm {

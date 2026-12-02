@@ -521,8 +521,8 @@ paths:
 
   /vm.fork-prepare:
     put:
-      summary: Prepare rollback-owned disk branches for offline live capture.
-      description: Keeps the source running. Only one preparation is retained per VM; replacement rolls it back. The subsequent fork must match the request and disk configuration. Final quiescence, source identity validation and durability barriers remain mandatory.
+      summary: Reject legacy QCOW2 fork preparation in fork2.
+      description: The fork2 controller owns native disk preparation. This compatibility endpoint returns an unsupported error and does not modify the VM.
       requestBody:
         required: true
         content:
@@ -530,17 +530,15 @@ paths:
             schema:
               $ref: "#/components/schemas/VmForkConfig"
       responses:
-        200:
-          description: Prepared; the source is still running.
         500:
-          description: Preparation failed without committing a disk branch.
+          description: Legacy disk preparation is unsupported.
 
   /vm.fork:
     put:
       summary: Accept an experimental same-host VM fork.
       description: >-
         Requires x86_64 KVM, --enable-fork, a path API socket, private
-        anonymous RAM, socket serial, console off and local read-only disks.
+        anonymous RAM, socket serial, console off and immutable local disks or controller-owned native exports.
         External devices, event monitor, D-Bus, debugger and landlock are not
         supported. The source may be Running or Paused. The source runtime and
         HTTP service are stopped and rebuilt; the child gets a separate process
@@ -1820,10 +1818,10 @@ components:
 
         parent_disk_dir:
           type: string
-          description: Required with one writable buffered disk. Absolute managed directory on the same filesystem as the source; created on first fork.
+          description: Legacy QCOW2 branching; rejected by fork2.
         child_disk_dir:
           type: string
-          description: Required with parent_disk_dir. New separate directory on the same filesystem. Owns hard links to sealed history and a private qcow2 leaf; caller owns cleanup after child exit.
+          description: Legacy QCOW2 branching; rejected by fork2.
         child_net:
           $ref: "#/components/schemas/NetConfig"
           description: Independent named TAP and MAC; one NIC with unchanged topology.

@@ -130,10 +130,6 @@ pub(super) type Result<T> = result::Result<T, Error>;
 
 /// Concrete backing file variants.
 pub(crate) enum BackingKind {
-    Inherited {
-        reader: std::sync::Arc<dyn metadata::BackingRead>,
-        depth: u32,
-    },
     /// Raw backing file.
     Raw(AlignedFile),
     /// QCOW2 backing parsed into metadata and raw file.
@@ -149,14 +145,6 @@ pub(crate) struct BackingFile {
 }
 
 impl BackingFile {
-    pub(super) fn depth(&self) -> u32 {
-        match &self.kind {
-            BackingKind::Raw(_) => 1,
-            BackingKind::Qcow { backing, .. } => 1 + backing.as_ref().map_or(0, |b| b.depth()),
-            BackingKind::Inherited { depth, .. } => *depth,
-        }
-    }
-
     pub(super) fn new(
         backing_file_config: Option<&BackingFileConfig>,
         direct_io: bool,
@@ -186,18 +174,6 @@ impl BackingFile {
                 Error::BackingFileIo(config.path.clone(), e),
             )
         })?;
-
-        if config
-            .format
-            .is_none_or(|format| format == ImageType::Qcow2)
-            && let Some((reader, virtual_size, depth)) =
-                super::prepared::take_backing(&backing_raw_file, max_nesting_depth)?
-        {
-            return Ok(Some(Self {
-                kind: BackingKind::Inherited { reader, depth },
-                virtual_size,
-            }));
-        }
 
         let mut raw_file = AlignedFile::new(backing_raw_file, direct_io);
 
@@ -266,17 +242,10 @@ impl Debug for BackingFile {
 ///
 /// Used by [`crate::formats::qcow::QcowDisk`] when opening an image.
 pub(crate) fn parse_qcow(
-    mut file: AlignedFile,
+    file: AlignedFile,
     max_nesting_depth: u32,
     sparse: bool,
 ) -> BlockResult<(metadata::QcowState, Option<BackingFile>, bool)> {
-    let prepared_metadata = if file.is_writable() {
-        super::prepared::consume_metadata(file.file())?
-    } else {
-        None
-    };
-    let prepared = prepared_metadata.is_some();
-    file.set_initial_read_cache(prepared_metadata);
     let mut header = QcowHeader::new(&file).map_err(|e| {
         let kind = match &e {
             Error::InvalidMagic
@@ -425,7 +394,6 @@ pub(crate) fn parse_qcow(
     // Image already has dirty bit set. Refcounts may be invalid.
     if IncompatFeatures::from_bits_truncate(header.incompatible_features)
         .contains(IncompatFeatures::DIRTY)
-        && !prepared
     {
         log::warn!("QCOW2 image not cleanly closed, rebuilding refcounts");
         refcount_rebuild_required = true;
@@ -564,7 +532,7 @@ pub(crate) fn parse_qcow(
         l2_cache: CacheMap::new(100),
         refcounts,
         avail_clusters,
-        reserve_on_first_write: prepared,
+        reserve_on_first_write: false,
         initialized_clusters: Vec::new(),
         unref_clusters: Vec::new(),
     };
