@@ -115,7 +115,3 @@ tempfile = "3"
 
 [lints]
 workspace = true
-
-[[example]]
-name = "linux_fork"
-required-features = ["kvm"]
