@@ -3318,6 +3318,18 @@ impl Vm {
     }
 
     pub fn finish_incremental_restore_for_fork(&mut self) -> Result<()> {
+        if let Some(path) = std::env::var_os("KUASAR_RECORD_RESIDENCY") {
+            if self.get_state() != VmState::Paused {
+                return Err(Error::Restore(MigratableError::Restore(anyhow!(
+                    "Residency capture requires paused VM"
+                ))));
+            }
+            self.memory_manager
+                .lock()
+                .unwrap()
+                .record_present_pages(std::path::Path::new(&path))
+                .map_err(|e| Error::Restore(MigratableError::Restore(e.into())))?;
+        }
         self.memory_manager
             .lock()
             .unwrap()

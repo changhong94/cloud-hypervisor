@@ -3633,6 +3633,33 @@ impl cpu::Vcpu for KvmVcpu {
                 .map_err(|e| cpu::HypervisorCpuError::SetRegister(e.into()))?;
         }
 
+        // KVM's legacy MSR_IA32_TSC write heuristic can reuse a previous
+        // offset when the saved value is less than one second away. This
+        // also happens on pre-created vCPUs and moves the guest clock back
+        // behind the timekeeper state in restored RAM. Re-establish the
+        // saved value through the explicit offset API, which does not infer
+        // synchronization from the size of the write. The delta is in guest
+        // cycles, so it also applies when KVM uses TSC scaling.
+        if let Some(saved_tsc) = state
+            .msrs
+            .iter()
+            .find(|m| m.index == msr_index::MSR_IA32_TSC)
+        {
+            if let Some(offset) = self.tsc_offset()? {
+                let mut current = vec![MsrEntry {
+                    index: msr_index::MSR_IA32_TSC,
+                    ..Default::default()
+                }];
+                if self.get_msrs(&mut current)? != 1 {
+                    return Err(cpu::HypervisorCpuError::GetMsrEntries(anyhow!(
+                        "Could not read restored TSC for explicit offset restoration"
+                    )));
+                }
+                self.set_tsc_offset(
+                    offset.wrapping_add(saved_tsc.data.wrapping_sub(current[0].data)),
+                )?;
+            }
+        }
         self.set_vcpu_events(&state.vcpu_events)?;
 
         Ok(())
@@ -4230,6 +4257,45 @@ impl KvmVcpu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn restored_tsc_does_not_snap_back_to_prepared_vcpu_clock() {
+        use super::*;
+        let hv = KvmHypervisor::new().unwrap();
+        let vm = hv.create_vm(HypervisorVmConfig::default()).unwrap();
+        vm.enable_split_irq().unwrap();
+        let vcpu = vm.create_vcpu(0, None, Default::default()).unwrap();
+        if vcpu.tsc_offset().unwrap().is_none() {
+            return; // Explicit offset control requires Linux 5.16 or later.
+        }
+        let tsc = MsrEntry {
+            index: msr_index::MSR_IA32_TSC,
+            ..Default::default()
+        };
+        assert_eq!(vcpu.set_msrs(&[tsc]).unwrap(), 1);
+        let mut saved: VcpuKvmState = vcpu.state().unwrap().into();
+        let khz = u64::from(saved.tsc_khz.unwrap());
+        let target = khz * 900; // Less than KVM's one-second matching window.
+        saved
+            .msrs
+            .iter_mut()
+            .find(|m| m.index == tsc.index)
+            .unwrap()
+            .data = target;
+        vcpu.set_state(&saved.into()).unwrap();
+        let mut current = vec![tsc];
+        assert_eq!(vcpu.get_msrs(&mut current).unwrap(), 1);
+        assert!(
+            current[0].data >= target,
+            "TSC rolled back: {} < {target}",
+            current[0].data
+        );
+        assert!(
+            current[0].data - target < khz * 100,
+            "TSC advanced by over 100 ms"
+        );
+    }
+
     #[test]
     fn fork_halt_poll_override_keeps_host_default_unchanged() {
         use super::*;

@@ -26,6 +26,84 @@ use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 use crate::migration::transport::SocketStream;
 use crate::userfaultfd;
 
+// Receive authenticated bytes in wire order without a second payload buffer.
+// Scatter destinations are disjoint, fresh guest ranges supplied by the caller.
+fn read_exact_scatter(
+    reader: &mut impl Read,
+    mut buffers: &mut [io::IoSliceMut<'_>],
+) -> io::Result<()> {
+    while !buffers.is_empty() {
+        match reader.read_vectored(buffers) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(n) => io::IoSliceMut::advance_slices(&mut buffers, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Restore the missing-page invariant after a partial eager fill.
+/// The ranges must already be registered for missing faults, refer exclusively
+/// to fresh anonymous private RAM, and contain no initialized guest state.
+/// No guest consumer or fault handler may run concurrently.
+pub(crate) unsafe fn discard_uninitialized_ranges(uffd: &Uffd) -> io::Result<()> {
+    for range in uffd.ranges() {
+        // SAFETY: caller owns these registered, still-uninitialized ranges.
+        unsafe { discard_uninitialized_range(range.host_addr, range.length) }?;
+    }
+    Ok(())
+}
+
+// Caller exclusively owns this anonymous private range; it contains no state
+// that must be retained and cannot be accessed by a guest or a fault handler.
+unsafe fn discard_uninitialized_range(host: u64, length: u64) -> io::Result<()> {
+    // SAFETY: caller supplies the exclusive live mapping described above.
+    let result = unsafe {
+        libc::madvise(
+            host as *mut libc::c_void,
+            length as usize,
+            libc::MADV_DONTNEED,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod partial_delta_discard_tests {
+    #[test]
+    fn discard_only_lazy_pages_preserves_initialized_neighbors() {
+        let page = vm_allocator::page_size::get_page_size() as usize;
+        // SAFETY: this test owns the mapping, never shares it, and unmaps last.
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                page * 3,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(ptr, libc::MAP_FAILED);
+            let base = ptr.cast::<u8>();
+            // Simulate present zero neighbors left by a huge-page eager fault.
+            std::ptr::write_bytes(base, 0, page * 3);
+            *base = 0x41;
+            *base.add(page * 2) = 0x42;
+            super::discard_uninitialized_range(base.add(page) as u64, page as u64).unwrap();
+            let mut resident = [0u8; 3];
+            assert_eq!(libc::mincore(ptr, page * 3, resident.as_mut_ptr()), 0);
+            assert_eq!(resident[1] & 1, 0);
+            assert_eq!(*base, 0x41);
+            assert_eq!(*base.add(page * 2), 0x42);
+            assert_eq!(libc::munmap(ptr, page * 3), 0);
+        }
+    }
+}
+
 pub(crate) fn trace_remote_fault(event: &str, offset: u64, bytes: u64, result: i32) {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var("KUASAR_REMOTE_FAULT_TRACE").as_deref() == Ok("1")) {
@@ -339,6 +417,9 @@ impl Uffd {
 /// Callers publish every page in their existing bitmap, including speculative
 /// neighbors, so queued faults and background loading do not fetch them again.
 pub(crate) trait UffdMemorySource: Send {
+    fn speculative_pages(&self) -> Vec<u64> {
+        Vec::new()
+    }
     fn resolve(
         &mut self,
         uffd_fd: BorrowedFd<'_>,
@@ -441,9 +522,16 @@ pub(crate) struct ManifestPageDescriptor {
     #[serde(default)]
     initialize_delta: bool,
     #[serde(default)]
+    initialize_small_delta: bool,
+    #[serde(default)]
+    recorded_delta: Vec<(u64, u64)>,
+    #[serde(default)]
+    prefetch_recorded: bool,
+    #[serde(default)]
     native_handler: bool,
 }
 pub(crate) struct ManifestUffdMemorySource {
+    speculative: Vec<u64>,
     pub(crate) native_handler: bool,
     local: Option<LocalSnapshotPages>,
     read_window_bytes: u64,
@@ -463,10 +551,15 @@ impl ManifestUffdMemorySource {
         {
             return Err(io::Error::other("Invalid Manifest read window"));
         }
-        if d.initialize_delta && !d.local_file_plan {
+        if (d.initialize_delta || d.initialize_small_delta || !d.recorded_delta.is_empty())
+            && !d.local_file_plan
+        {
             return Err(io::Error::other(
                 "Inline delta requires a local parent plan",
             ));
+        }
+        if d.initialize_delta && d.initialize_small_delta {
+            return Err(io::Error::other("Conflicting delta initialization modes"));
         }
         if d.incremental && d.baseline.is_none() {
             return Err(io::Error::other("Missing incremental memory baseline"));
@@ -517,7 +610,34 @@ impl ManifestUffdMemorySource {
         } else {
             None
         };
+        let mut speculative = Vec::new();
+        if d.prefetch_recorded {
+            let plan = local
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Prefetch requires local plan"))?;
+            let mut end = 0;
+            let mut total = 0;
+            for &(off, len) in &d.recorded_delta {
+                if off < end
+                    || off % 4096 != 0
+                    || len == 0
+                    || len % 4096 != 0
+                    || off.checked_add(len).is_none()
+                    || len > 64 * 1024 * 1024 - total
+                    || !plan
+                        .missing
+                        .iter()
+                        .any(|&(a, n)| off >= a && off + len <= a + n)
+                {
+                    return Err(io::Error::other("Invalid speculative range"));
+                }
+                speculative.extend((off..off + len).step_by(4096));
+                end = off + len;
+                total += len;
+            }
+        }
         Ok(Self {
+            speculative,
             local,
             stream,
             buf: Vec::new(),
@@ -677,7 +797,7 @@ impl ManifestUffdMemorySource {
             .local
             .as_ref()
             .ok_or_else(|| io::Error::other("Missing local delta plan"))?;
-        if missing != local.missing || missing.iter().map(|e| e.1).sum::<u64>() > 16 * 1024 * 1024 {
+        if missing != local.missing || missing.iter().map(|e| e.1).sum::<u64>() > 64 * 1024 * 1024 {
             return Err(io::Error::other("Invalid inline delta plan"));
         }
         // Validate complete destination coverage before requesting any bytes.
@@ -709,6 +829,146 @@ impl ManifestUffdMemorySource {
             }
         }
         Ok(())
+    }
+
+    fn small_delta_ranges(missing: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut total = 0;
+        missing
+            .iter()
+            .copied()
+            .filter(|&(off, len)| {
+                if off % 4096 == 0
+                    && len > 0
+                    && len % 4096 == 0
+                    && len <= 64 * 1024
+                    && len <= 8 * 1024 * 1024 - total
+                {
+                    total += len;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) unsafe fn initialize_small_delta(
+        &mut self,
+        windows: &[(u64, u64, u64, i32)],
+        missing: &[(u64, u64)],
+    ) -> io::Result<Vec<(u64, u64)>> {
+        use std::io::Write;
+        let local = self
+            .local
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing local delta plan"))?;
+        if missing != local.missing {
+            return Err(io::Error::other("Invalid inline delta plan"));
+        }
+        let selected = Self::small_delta_ranges(missing);
+        let missing = selected.as_slice();
+        // Validate complete destination coverage before requesting any bytes.
+        for &(start, len) in missing {
+            let mut at = start;
+            for &(off, size, _, _) in windows {
+                if at >= off && at < off + size {
+                    at = (off + size).min(start + len);
+                }
+            }
+            if at != start + len {
+                return Err(io::Error::other("Unmapped inline delta"));
+            }
+        }
+        let mut request = [0u8; 16];
+        request[0] = 1;
+        self.stream.write_all(&request)?;
+        let mut batch = Vec::with_capacity(32);
+        for &(start, len) in missing {
+            for &(off, size, host, _) in windows {
+                let lo = start.max(off);
+                let hi = (start + len).min(off + size);
+                if lo >= hi {
+                    continue;
+                }
+                // SAFETY: map_local_cow has left these validated, disjoint delta
+                // windows private and anonymous; no vCPU/device can access them.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((host + lo - off) as *mut u8, (hi - lo) as usize)
+                };
+                batch.push(io::IoSliceMut::new(dst));
+                if batch.len() == 32 {
+                    read_exact_scatter(&mut self.stream, &mut batch)?;
+                    batch.clear();
+                }
+            }
+        }
+        read_exact_scatter(&mut self.stream, &mut batch)?;
+        Ok(selected)
+    }
+
+    pub(crate) unsafe fn initialize_recorded_delta(
+        &mut self,
+        windows: &[(u64, u64, u64, i32)],
+        missing: &[(u64, u64)],
+        chosen: &[(u64, u64)],
+    ) -> io::Result<Vec<(u64, u64)>> {
+        use std::io::Write;
+        let local = self
+            .local
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing local delta plan"))?;
+        if missing != local.missing {
+            return Err(io::Error::other("Invalid inline delta plan"));
+        }
+        let selected = chosen.to_vec();
+        let mut end = 0;
+        let mut total = 0u64;
+        for &(off, len) in &selected {
+            if off < end
+                || off % 4096 != 0
+                || len == 0
+                || len % 4096 != 0
+                || off.checked_add(len).is_none()
+                || !missing.iter().any(|&(a, n)| off >= a && off + len <= a + n)
+                || len > 64 * 1024 * 1024 - total
+            {
+                return Err(io::Error::other("Invalid recorded delta selection"));
+            }
+            end = off + len;
+            total += len;
+        }
+        let missing = selected.as_slice();
+        // Validate complete destination coverage before requesting any bytes.
+        for &(start, len) in missing {
+            let mut at = start;
+            for &(off, size, _, _) in windows {
+                if at >= off && at < off + size {
+                    at = (off + size).min(start + len);
+                }
+            }
+            if at != start + len {
+                return Err(io::Error::other("Unmapped inline delta"));
+            }
+        }
+        let mut request = [0u8; 16];
+        request[0] = 2;
+        self.stream.write_all(&request)?;
+        for &(start, len) in missing {
+            for &(off, size, host, _) in windows {
+                let lo = start.max(off);
+                let hi = (start + len).min(off + size);
+                if lo >= hi {
+                    continue;
+                }
+                // SAFETY: map_local_cow has left these validated, disjoint delta
+                // windows private and anonymous; no vCPU/device can access them.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut((host + lo - off) as *mut u8, (hi - lo) as usize)
+                };
+                self.stream.read_exact(dst)?;
+            }
+        }
+        Ok(selected)
     }
 
     // Only affine, page-aligned raw ancestors can seed the address space.
@@ -1159,6 +1419,9 @@ fn install_manifest_tail(fd: BorrowedFd<'_>, addr: u64, data: &[u8]) -> u64 {
 }
 
 impl UffdMemorySource for ManifestUffdMemorySource {
+    fn speculative_pages(&self) -> Vec<u64> {
+        self.speculative.clone()
+    }
     fn native_handler(&self) -> bool {
         self.native_handler
     }
@@ -1577,6 +1840,7 @@ mod manifest_tests {
             server.write_all(&vec![9; 4096]).unwrap();
         });
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: Some(LocalSnapshotPages {
                 files: vec![File::open(tmp.path()).unwrap()],
@@ -1661,6 +1925,7 @@ mod manifest_tests {
         copy(fd.as_fd(), ptr as u64 + 4096, live.as_ptr(), 4096).unwrap();
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: None,
             zero_ranges: Vec::new(),
@@ -1733,6 +1998,7 @@ mod manifest_tests {
         delta.as_file().write_all_at(&vec![9; 2 * 4096], 0).unwrap();
         let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: Some(LocalSnapshotPages {
                 missing: Vec::new(),
@@ -1839,6 +2105,7 @@ mod manifest_tests {
         tmp.as_file().write_all_at(&[9; 4096], 4096).unwrap();
         let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: Some(LocalSnapshotPages {
                 missing: Vec::new(),
@@ -2035,6 +2302,7 @@ mod manifest_tests {
         copy(fd.as_fd(), ptr as u64 + 8192, [0xa5; 4096].as_ptr(), 4096).unwrap();
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: None,
             zero_ranges: vec![(0, 12288)],
@@ -2100,6 +2368,24 @@ mod manifest_tests {
         }
     }
     #[test]
+    fn hybrid_delta_selection_is_bounded_and_keeps_large_ranges_missing() {
+        assert_eq!(
+            ManifestUffdMemorySource::small_delta_ranges(&[
+                (0, 4096),
+                (4096, 131072),
+                (1048576, 65536),
+                (3, 4096)
+            ]),
+            vec![(0, 4096), (1048576, 65536)]
+        );
+        let ranges: Vec<_> = (0..200).map(|i| (i * 65536, 65536)).collect();
+        assert_eq!(
+            ManifestUffdMemorySource::small_delta_ranges(&ranges).len(),
+            128
+        );
+    }
+
+    #[test]
     fn inline_delta_initializes_only_missing_private_bytes() {
         let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
@@ -2109,6 +2395,7 @@ mod manifest_tests {
             server.write_all(&[9; 4096]).unwrap();
         });
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: Some(LocalSnapshotPages {
                 files: Vec::new(),
@@ -2128,6 +2415,82 @@ mod manifest_tests {
         let windows = [(0, 8192, ram.as_mut_ptr() as u64, 0)];
         // SAFETY: exclusively owned test RAM, with no other reader/writer.
         unsafe { source.initialize_delta(&windows, &[(4096, 4096)]) }.unwrap();
+        assert_eq!(&ram[..4096], &[7; 4096]);
+        assert_eq!(&ram[4096..], &[9; 4096]);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn hybrid_delta_initializes_selected_private_bytes() {
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            let mut req = [1; 16];
+            server.read_exact(&mut req).unwrap();
+            assert_eq!(req[0], 1);
+            assert_eq!(&req[1..], &[0; 15]);
+            server.write_all(&[9; 4096]).unwrap();
+        });
+        let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
+            native_handler: false,
+            local: Some(LocalSnapshotPages {
+                files: Vec::new(),
+                size: 8192,
+                extents: Vec::new(),
+                missing: vec![(4096, 4096)],
+            }),
+            zero_ranges: Vec::new(),
+            stream: client,
+            buf: Vec::new(),
+            cache_offset: 0,
+            cached_windows: std::collections::VecDeque::new(),
+            read_window_bytes: 65536,
+            chunk_window: false,
+        };
+        let mut ram = vec![7u8; 8192];
+        let windows = [(0, 8192, ram.as_mut_ptr() as u64, 0)];
+        // SAFETY: exclusively owned test RAM, with no other reader/writer.
+        let selected = unsafe { source.initialize_small_delta(&windows, &[(4096, 4096)]) }.unwrap();
+        assert_eq!(selected, vec![(4096, 4096)]);
+        assert_eq!(&ram[..4096], &[7; 4096]);
+        assert_eq!(&ram[4096..], &[9; 4096]);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn recorded_delta_installs_only_selected_subrange() {
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            let mut req = [1; 16];
+            server.read_exact(&mut req).unwrap();
+            assert_eq!(req[0], 2);
+            assert_eq!(&req[1..], &[0; 15]);
+            server.write_all(&[9; 4096]).unwrap();
+        });
+        let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
+            native_handler: false,
+            local: Some(LocalSnapshotPages {
+                files: Vec::new(),
+                size: 8192,
+                extents: Vec::new(),
+                missing: vec![(0, 8192)],
+            }),
+            zero_ranges: Vec::new(),
+            stream: client,
+            buf: Vec::new(),
+            cache_offset: 0,
+            cached_windows: std::collections::VecDeque::new(),
+            read_window_bytes: 65536,
+            chunk_window: false,
+        };
+        let mut ram = vec![7u8; 8192];
+        let windows = [(0, 8192, ram.as_mut_ptr() as u64, 0)];
+        // SAFETY: exclusively owned test RAM, with no other reader/writer.
+        let selected =
+            unsafe { source.initialize_recorded_delta(&windows, &[(0, 8192)], &[(4096, 4096)]) }
+                .unwrap();
+        assert_eq!(selected, vec![(4096, 4096)]);
         assert_eq!(&ram[..4096], &[7; 4096]);
         assert_eq!(&ram[4096..], &[9; 4096]);
         worker.join().unwrap();
@@ -2156,6 +2519,7 @@ mod manifest_tests {
                 }
             });
             let mut source = ManifestUffdMemorySource {
+                speculative: Vec::new(),
                 native_handler: false,
                 local: None,
                 zero_ranges: Vec::new(),
@@ -2204,6 +2568,7 @@ mod manifest_tests {
             }
         });
         let mut source = ManifestUffdMemorySource {
+            speculative: Vec::new(),
             native_handler: false,
             local: None,
             zero_ranges: Vec::new(),
@@ -2226,5 +2591,56 @@ mod manifest_tests {
         assert_eq!(source.read_page(&range, 1).unwrap(), &[7; 4096]);
         assert!(source.read_page(&range, 3).is_err());
         worker.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scatter_delta_tests {
+    use std::io::{self, Read};
+
+    use super::read_exact_scatter;
+
+    struct Fragmented {
+        bytes: io::Cursor<Vec<u8>>,
+        interrupted: bool,
+    }
+    impl Read for Fragmented {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let n = dst.len().min(3);
+            self.bytes.read(&mut dst[..n])
+        }
+    }
+    #[test]
+    fn scatter_delta_partial_reads_preserve_order_and_gaps() {
+        let mut first = [0u8; 7];
+        let mut second = [0u8; 5];
+        let mut reader = Fragmented {
+            bytes: io::Cursor::new((0..12).collect()),
+            interrupted: false,
+        };
+        read_exact_scatter(
+            &mut reader,
+            &mut [
+                io::IoSliceMut::new(&mut first),
+                io::IoSliceMut::new(&mut second),
+            ],
+        )
+        .unwrap();
+        assert_eq!(first, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(second, [7, 8, 9, 10, 11]);
+    }
+    #[test]
+    fn scatter_delta_short_payload_fails() {
+        let mut dst = [0u8; 8];
+        let error = read_exact_scatter(
+            &mut io::Cursor::new(vec![1; 7]),
+            &mut [io::IoSliceMut::new(&mut dst)],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

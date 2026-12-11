@@ -1167,7 +1167,43 @@ impl MemoryManager {
                     let delta_started = std::time::Instant::now();
                     let delta_ranges = missing.len();
                     let delta_bytes: u64 = missing.iter().map(|(_, len)| *len).sum();
-                    if d["initialize_delta"].as_bool().unwrap_or(false) {
+                    if d.get("recorded_delta").is_some()
+                        && !d["prefetch_recorded"].as_bool().unwrap_or(false)
+                    {
+                        let chosen: Vec<(u64, u64)> =
+                            serde_json::from_value(d["recorded_delta"].clone())
+                                .map_err(|e| Error::SnapshotMmap(io::Error::other(e)))?;
+                        // SAFETY: same fresh private windows, before any guest access.
+                        let selected = unsafe {
+                            source.initialize_recorded_delta(&windows, &missing, &chosen)
+                        }
+                        .map_err(Error::SnapshotMmap)?;
+                        missing.retain(|&(off, len)| {
+                            !selected.iter().any(|&(a, n)| a == off && n == len)
+                        });
+                        // Subtract partial selections, retaining every unfilled byte for UFFD.
+                        let mut remaining = Vec::new();
+                        for (off, len) in missing {
+                            let mut at = off;
+                            for &(a, n) in &selected {
+                                if a >= at && a < off + len {
+                                    if a > at {
+                                        remaining.push((at, a - at));
+                                    }
+                                    at = a + n;
+                                }
+                            }
+                            if at < off + len {
+                                remaining.push((at, off + len - at));
+                            }
+                        }
+                        missing = remaining;
+                    } else if d["initialize_small_delta"].as_bool().unwrap_or(false) {
+                        // SAFETY: fresh private mappings, before vCPU or device access.
+                        let selected = unsafe { source.initialize_small_delta(&windows, &missing) }
+                            .map_err(Error::SnapshotMmap)?;
+                        missing.retain(|range| selected.binary_search(range).is_err());
+                    } else if d["initialize_delta"].as_bool().unwrap_or(false) {
                         // SAFETY: these are the same fresh private windows just
                         // mapped above, before any guest consumer is registered.
                         unsafe { source.initialize_delta(&windows, &missing) }
@@ -1234,6 +1270,15 @@ impl MemoryManager {
         else {
             return Ok(());
         };
+        if local_missing.is_some() {
+            // Partial eager initialization can fault in a transparent huge page,
+            // making adjacent, still-uninitialized delta pages present as zeros.
+            // Register first, then discard ONLY the remaining lazy ranges so
+            // their first access must be served by the authenticated pager.
+            // SAFETY: no vCPU/device runs yet; these fresh anonymous ranges
+            // exclude all mapped template and initialized delta pages.
+            unsafe { uffd::discard_uninitialized_ranges(&uffd) }.map_err(Error::SnapshotMmap)?;
+        }
         // Per-range bitmap tracking which pages have been populated by the
         // on-demand fault handler. Lets the prefault cursor skip them without
         // doing a wasted file read + UFFDIO_COPY.
@@ -1761,6 +1806,21 @@ impl MemoryManager {
         let vmm_uffd = &uffds[0];
         let ranges = vmm_uffd.ranges();
 
+        // One owner handles faults and idle-time prefetch. Keep the source and
+        // installation path serialized; completion never overwrites guest RAM.
+        let mut speculative: std::collections::VecDeque<_> = source
+            .speculative_pages()
+            .into_iter()
+            .filter_map(|off| {
+                ranges.iter().enumerate().find_map(|(i, r)| {
+                    if off >= r.source_offset && off < r.source_offset + r.length {
+                        Some((i, (off - r.source_offset) / r.page_size))
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
         let total_pages: u64 = ranges.iter().map(UffdRange::num_pages).sum();
         let mut pages_served: u64 = 0;
         let mut pages_prefaulted: u64 = 0;
@@ -1804,7 +1864,11 @@ impl MemoryManager {
         loop {
             // Block only when prefault is done; otherwise poll non-blocking
             // so we can advance prefault between faults.
-            let timeout = if prefault_active { 0 } else { -1 };
+            let timeout = if prefault_active || !speculative.is_empty() {
+                0
+            } else {
+                -1
+            };
             let num_events = match epoll::wait(epoll_fd, timeout, &mut events) {
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -2008,6 +2072,24 @@ impl MemoryManager {
                 continue;
             }
 
+            if let Some((ri, pi)) = speculative.pop_front() {
+                if !source_failed && !served_bitmap[ri].is_bit_set(pi as usize) {
+                    match source.resolve(vmm_uffd.fd(), &ranges[ri], pi, &served_bitmap[ri]) {
+                        Ok(populated) => {
+                            for page in populated {
+                                served_bitmap[ri].set_bit(page as usize);
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Speculative prefetch stopped: {e}");
+                            speculative.clear();
+                        }
+                    }
+                }
+                // Do not mark the whole restore complete: unselected pages
+                // remain registered and must continue to receive demand faults.
+                continue;
+            }
             if !prefault_active {
                 continue;
             }
@@ -3208,6 +3290,59 @@ impl MemoryManager {
         self.next_hotplug_slot += 1;
 
         Ok(region)
+    }
+
+    pub fn record_present_pages(&self, path: &std::path::Path) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let table = self
+            .memory_range_table(MemoryRangePolicy::Full)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mem = self.guest_memory.memory();
+        let pagemap = std::fs::File::open("/proc/self/pagemap")?;
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut cursor = 0u64;
+        let mut swapped = 0u64;
+        let start = std::time::Instant::now();
+        for range in table.ranges() {
+            let host = mem
+                .get_host_address(GuestAddress(range.gpa))
+                .map_err(|e| io::Error::other(e.to_string()))? as u64;
+            let mut at = 0;
+            let mut buf = [0u8; 65536];
+            while at < range.length {
+                let pages = ((range.length - at) / 4096).min(8192) as usize;
+                if pages == 0 {
+                    return Err(io::Error::other("Unaligned residency geometry"));
+                }
+                pagemap.read_exact_at(&mut buf[..pages * 8], ((host + at) / 4096) * 8)?;
+                for word in buf[..pages * 8].chunks_exact(8) {
+                    let entry = u64::from_ne_bytes(word.try_into().unwrap());
+                    if entry & (1 << 62) != 0 {
+                        swapped += 1;
+                    }
+                    if entry & (1 << 63) != 0 {
+                        let off = cursor + at;
+                        if let Some(last) = runs.last_mut()
+                            && last.0 + last.1 == off
+                        {
+                            last.1 += 4096;
+                        } else {
+                            runs.push((off, 4096));
+                        }
+                    }
+                    at += 4096;
+                }
+            }
+            cursor += range.length;
+        }
+        let value = serde_json::json!({"logical_bytes":cursor,"present_ranges":runs,"swapped_pages":swapped,"scan_us":start.elapsed().as_micros()});
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(serde_json::to_string(&value)?.as_bytes())?;
+        Ok(())
     }
 
     pub fn guest_memory(&self) -> GuestMemoryAtomic<GuestMemoryMmap> {
